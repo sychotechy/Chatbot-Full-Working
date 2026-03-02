@@ -121,49 +121,72 @@ def multimodal_input():
     video_frames = request.files.getlist('frames')
     metadata = request.form.get('metadata')
     session_id = request.form.get('session_id')
-
     current_user_id = get_jwt_identity()
-    
+
+    # ── DIAGNOSTIC: log what we actually received from the browser ────────────
+    # Log to file instead of just stdout so we can read it programmatically
+    log_path = os.path.join(os.getcwd(), 'diagnostics.log')
+    def dlog(msg):
+        with open(log_path, 'a') as lf:
+            lf.write(msg + "\n")
+        print(msg)
+
+    dlog(f"\n{'='*60}")
+    dlog(f"[Multimodal] Audio file: '{audio_file.filename}', content_type='{audio_file.content_type}'")
+    # Read size without consuming the stream
+    audio_file.stream.seek(0, 2)
+    audio_size = audio_file.stream.tell()
+    audio_file.stream.seek(0)
+    dlog(f"[Multimodal] Audio size: {audio_size} bytes")
+    dlog(f"[Multimodal] Video frames received: {len(video_frames)}")
+    dlog(f"[Multimodal] Session ID: {session_id}")
+    dlog(f"{'='*60}")
+    # ──────────────────────────────────────────────────────────────────────────
+
     # 2. Parallel Processing Definition
     def process_audio(f):
-        # Save temp
-        filename = secure_filename(f.filename)
+        filename = secure_filename(f.filename) if f.filename else "audio.webm"
         path = os.path.join('/tmp', filename)
         f.save(path)
-        
-        # TRANSCRIPTION (Real Whisper)
+        dlog(f"[Audio] Saved to: {path} ({os.path.getsize(path)} bytes)")
+
+        # TRANSCRIPTION (Whisper — auto-converts webm→wav)
         text = audio_prep.transcribe(path)
-        
-        # Audio Features (Standardize Prosody)
+        dlog(f"[Audio] Transcribed text: '{text}'")
+
+        # Audio prosodic features
         audio_features = audio_prep.extract_prosodic_features(path)
-        
-        # BERT Embeddings (Architecture Compliance)
-        # Extract 768-dim vector from text
-        text_features = text_extractor.get_embedding(text)
-        
+        # Also compute from same file (already saved)
+        text_features = text_extractor.get_embedding(text) if text and text.strip() else None
+
         return {
             "text": text,
-            "text_features": text_features, 
+            "text_features": text_features,
             "audio_features": audio_features,
             "audio_emotion": None
         }
 
     def process_video(frame_list):
         emotions = []
-        for frame in frame_list:
-            res = video_prep.extract_face_emotions(frame.read())
+        for i, frame in enumerate(frame_list):
+            frame_bytes = frame.read()
+            res = video_prep.extract_face_emotions(frame_bytes)
             if res:
                 emotions.append(res)
-        
-        # Aggregate
+                dlog(f"[Video] Frame {i}: {dict(sorted(res.items(), key=lambda x: -x[1])[:3])}")
+            else:
+                dlog(f"[Video] Frame {i}: DeepFace returned None (no face detected)")
+
         if not emotions:
-            return {"Neutral": 1.0}
-            
-        # Average probabilities
+            dlog("[Video] No usable frames — video_res will be empty")
+            return {}
+
+        # Average across all detected frames
         avg_emotion = {}
         for k in emotions[0].keys():
-            avg_emotion[k] = sum(d[k] for d in emotions) / len(emotions)
-            
+            avg_emotion[k] = sum(d.get(k, 0.0) for d in emotions) / len(emotions)
+
+        dlog(f"[Video] Averaged emotion: {dict(sorted(avg_emotion.items(), key=lambda x: -x[1])[:3])}")
         return avg_emotion
 
     # 3. Execute Parallel
@@ -175,28 +198,29 @@ def multimodal_input():
             video_args=(video_frames,)
         )
     except Exception as e:
-        return jsonify({"error": f"Processing failed: {str(e)}"}), 500
+        dlog(f"[Multimodal] Parallel processing FAILED: {e}")
+        import traceback; dlog(traceback.format_exc()); traceback.print_exc()
+        return jsonify({"error": f"Processing failed: {str(e)}\n{traceback.format_exc()}"}), 500
 
-    # 4. Feature Fusion & Hybrid Decision (Architecture Compliance)
-    
-    # A. Feature Level Fusion (Concatenation)
-    # Vectors: Text(768) + Audio(15) + Video(7)
-    fused_vector = FeatureFusion.fuse_features(
-        text_features=audio_res.get('text_features'),
-        audio_features=audio_res.get('audio_features'),
-        visual_features=video_res # dict or list
+    dlog(f"[Multimodal] Pipeline result — text='{audio_res.get('text')}', video_empty={not bool(video_res)}")
+
+    # 4. Hybrid Classification — Late-Decision Fusion (Per SDD)
+    # Pass each modality INDEPENDENTLY to the classifier, not as a concat vector
+    final_scores = classifier.predict(
+        text=audio_res.get('text'),
+        video_emotion_dict=video_res if video_res else None,     # Raw DeepFace dict
+        audio_features=audio_res.get('audio_features')           # Raw 15-dim prosody
     )
-    
-    # B. Hybrid Classification
-    # Pass fused vector and text (for BERT pipeline fallback)
-    final_scores = classifier.predict(feature_vector=fused_vector, text=audio_res.get('text'))
-    
+    dlog(f"[Classifier] Final fused scores: {dict(sorted(final_scores.items(), key=lambda x: -x[1])[:4]) if final_scores else 'None'}")
+
     # Determine Max State
     detected_state = "Neutral"
     if final_scores:
         detected_state = max(final_scores, key=final_scores.get)
-        if final_scores[detected_state] < 0.3:
+        # Only override to Neutral if confidence is extremely low
+        if final_scores[detected_state] < 0.15:
             detected_state = "Neutral"
+        dlog(f"[Route] Final scores: {dict(sorted(final_scores.items(), key=lambda x: -x[1])[:4])} → {detected_state}")
 
     # Risk Assessment
     risk = "Low"
